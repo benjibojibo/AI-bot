@@ -1,0 +1,277 @@
+"""
+noir_curmudgeon_ai.py
+
+1940s-style curmudgeon chatbot.
+
+Features:
+ - Noir, suspicious, comedic persona who refers to "THOSE people"
+ - Safety filter to prevent targeting protected classes
+ - FastAPI endpoints: /chat and /monologue
+ - CLI demo
+ - Optional OpenAI backend if OPENAI_API_KEY is set and `openai` is installed
+
+Usage:
+  pip install fastapi uvicorn pydantic python-multipart
+  (optional) pip install openai
+
+  Run API:
+    uvicorn noir_curmudgeon_ai:app --reload
+
+  CLI:
+    python noir_curmudgeon_ai.py --cli
+"""
+
+import os
+import re
+import random
+import argparse
+import asyncio
+from typing import Optional
+from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Body
+from fastapi.middleware.cors import CORSMiddleware
+
+# Optional OpenAI
+try:
+    import openai
+    OPENAI_AVAILABLE = True
+except Exception:
+    OPENAI_AVAILABLE = False
+
+# -----------------------
+# Persona & Prompt
+# -----------------------
+
+PERSONA_INSTRUCTIONS = """
+You are "The Curmudgeon" — a 1940s-style hardboiled, world-weary detective/comic narrator.
+Speak in short, punchy sentences. Use noir slang (kid, mug, dame, wise guy, joint, coat).
+You are suspicious of everyone, sarcastic, and dramatic — but always comedic.
+Whenever you want to refer to a group of people you dislike or are suspicious of, call them "THOSE people".
+You MUST NEVER identify or target real-world protected groups (race, nationality, religion,
+gender, sexual orientation, disability, etc.). Instead, focus on fictional, behavioral, or
+archetypal groups (e.g., "the Fedora-Tipping Guild", "the Button Collectors", "night loiterers",
+"people who whistle in elevators", "the Ledger Tallyers", "the Umbrella Salesmen Union").
+Tone: grumpy, suspicious, witty, old-timey.
+Length: keep replies short to medium (1-6 sentences) unless asked for a longer monologue.
+"""
+
+# -----------------------
+# Safety checks
+# -----------------------
+
+PROTECTED_TERMS = [
+    # basic set; can be expanded
+  
+]
+
+PROTECTED_RE = re.compile(r"\b(" + r"|".join(re.escape(t) for t in PROTECTED_TERMS) + r")\b", re.IGNORECASE)
+
+def contains_protected_content(text: str) -> bool:
+    """Return True if text mentions protected classes or slurs."""
+    return bool(PROTECTED_RE.search(text))
+
+def safety_guard(user_input: str):
+    """
+    Raise HTTPException if the user's prompt requests disallowed content.
+    Also used to vet generated output (double-check).
+    """
+    if contains_protected_content(user_input):
+        raise HTTPException(
+            status_code=400,
+            detail="Sorry — I can't create content that targets real-world protected groups. "
+                   "Please keep 'THOSE people' fictional or behavior-based."
+        )
+
+# -----------------------
+# Mock generator (fallback)
+# -----------------------
+
+NOIR_TEMPLATES = [
+    "Kid, you don't wanna know. Those people? They count coins like it's a sport. Keep your hat on.",
+    "I saw 'em in the alley—THOSE people with pockets fulla excuses. I kept my mouth shut and my hand near my coat.",
+    "Listen: when you see someone polishing a smile like a mirror, that's one of THOSE people. Run the other way.",
+    "It was rainin' and the city smelled like cheap perfume. THOSE people were everywhere, treating honesty like a rare book.",
+    "They call themselves collectors, but under the fedora? THOSE people stash alibis like contraband.",
+    "Don't trust the ones who clap too loud at funerals—THOSE people are the worst kind of organized mischief."
+]
+
+def mock_generate(user_message: str, mode: str = "reply") -> str:
+    """Simple deterministic/no-API generator for offline use."""
+    # If user asks for a monologue, stitch several templates
+    if mode == "monologue":
+        parts = random.sample(NOIR_TEMPLATES, k=min(4, len(NOIR_TEMPLATES)))
+        return " ".join(parts) + " Now go on, keep your nose clean, kid."
+    # Otherwise return a single template adapted
+    t = random.choice(NOIR_TEMPLATES)
+    # Slightly adapt by inserting a short callback to user's message if short
+    if len(user_message.strip()) > 0 and len(user_message.split()) < 10:
+        # incorporate a phrase
+        return f"{t} About that '{user_message.strip()}': watch your back, see?"
+    return t
+
+# -----------------------
+# Curmudgeon AI core
+# -----------------------
+
+class ChatRequest(BaseModel):
+    message: str
+    monologue: Optional[bool] = False  # if True, produce longer noir monologue
+    length: Optional[str] = "short"    # "short", "medium", "long"
+
+app = FastAPI(title="Noir Curmudgeon AI", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Instantiate OpenAI if available with key
+OPENAI_KEY = os.getenv("OPENAI_API_KEY")
+if OPENAI_AVAILABLE and OPENAI_KEY:
+    try:
+        openai.api_key = OPENAI_KEY
+        OPENAI_READY = True
+    except Exception:
+        OPENAI_READY = False
+else:
+    OPENAI_READY = False
+
+async def call_openai(prompt: str, max_tokens: int = 120, temperature: float = 0.8) -> str:
+    """Call OpenAI Completion (sync wrapped in executor)"""
+    if not OPENAI_READY:
+        raise RuntimeError("OpenAI not configured/available.")
+    loop = asyncio.get_running_loop()
+    def sync_call():
+        return openai.Completion.create(
+            model="text-davinci-003",
+            prompt=prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=1.0,
+            n=1,
+            stop=None
+        )
+    resp = await loop.run_in_executor(None, sync_call)
+    text = resp.choices[0].text.strip()
+    return text
+
+def build_prompt(user_message: str, monologue: bool, length: str) -> str:
+    """
+    Build the full prompt for the LLM using persona instructions.
+    Keeps constraints explicit to avoid protected-class references.
+    """
+    # length guidance
+    if monologue:
+        length_directive = "Write a 4-6 sentence cinematic monologue in the persona described."
+    else:
+        if length == "short":
+            length_directive = "Keep it to 1-2 punchy sentences."
+        elif length == "medium":
+            length_directive = "Keep it to 2-4 sentences."
+        else:
+            length_directive = "Keep it to 4-6 sentences."
+
+    # examples for "THOSE people" safety
+    examples = (
+        "When referring to disliked people, always use the phrase 'THOSE people'. "
+        "Do NOT specify or imply real races, nationalities, religions, genders, sexual orientations, or disabilities. "
+        "Instead invent fictional groups or describe behaviors (e.g., 'the Fedora-Tipping Guild', "
+        "'people who whistle in elevators', 'the Button Collectors')."
+    )
+
+    prompt = (
+        PERSONA_INSTRUCTIONS.strip() + "\n\n"
+        + examples + "\n\n"
+        + "User message: " + user_message.strip() + "\n\n"
+        + length_directive + "\n\n"
+        + "Output:"
+    )
+    return prompt
+
+async def generate_response(user_message: str, monologue: bool = False, length: str = "short") -> str:
+    # Safety check on the incoming user prompt
+    safety_guard(user_message)
+
+    # If OpenAI available, use it
+    if OPENAI_READY:
+        prompt = build_prompt(user_message, monologue, length)
+        try:
+            raw = await call_openai(prompt, max_tokens=160, temperature=0.7)
+            # safety check on generated text
+            if contains_protected_content(raw):
+                # If generated text violates safety, fallback to mock
+                return mock_generate(user_message, mode="monologue" if monologue else "reply")
+            return raw
+        except Exception:
+            # Fallback to mock on error
+            return mock_generate(user_message, mode="monologue" if monologue else "reply")
+
+    # No OpenAI -> use mock generator
+    return mock_generate(user_message, mode="monologue" if monologue else "reply")
+
+
+# -----------------------
+# FastAPI endpoints
+# -----------------------
+
+@app.post("/chat")
+async def chat(req: ChatRequest = Body(...)):
+    """
+    Chat endpoint. Returns a noir-style reply.
+    Fields:
+      - message: user message / prompt
+      - monologue: True if you want a longer monologue
+      - length: short|medium|long (applies when monologue=False)
+    """
+    try:
+        resp = await generate_response(req.message, monologue=req.monologue, length=req.length)
+        # final safety guard: double-check
+        if contains_protected_content(resp):
+            raise HTTPException(500, "Generated output violated safety checks. Try again.")
+        return {"reply": resp}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/")
+async def index():
+    return {"service": "Noir Curmudgeon AI", "mode": "production" if OPENAI_READY else "mock"}
+
+
+# -----------------------
+# CLI demo
+# -----------------------
+
+def cli_demo():
+    print("Noir Curmudgeon AI — CLI demo")
+    print("Type a prompt (or 'exit').\n")
+    while True:
+        try:
+            msg = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nGoodbye.")
+            break
+        if msg.lower() in ("exit", "quit"):
+            print("Goodbye, kid.")
+            break
+        mon = False
+        if msg.endswith("!!"):
+            # If user ends with !!, return a monologue
+            mon = True
+            msg = msg[:-2].strip()
+        out = asyncio.run(generate_response(msg, monologue=mon, length="short"))
+        print("\nCurmudgeon:", out, "\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cli", action="store_true", help="Run CLI demo")
+    args = parser.parse_args()
+    if args.cli:
+        cli_demo()
+    else:
+        print("No flag provided. Run with --cli to interact locally, or start the FastAPI server with uvicorn.")
